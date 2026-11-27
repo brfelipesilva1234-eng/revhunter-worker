@@ -1,4 +1,6 @@
 
+// RevHunter Worker - atualização 2
+
 const PROJECT_ID = "gen-lang-client-09069058-2a321";
 const DATABASE_ID = "revhunter";
 const FIREBASE_API_KEY = "AIzaSyCDsSxAMZ3HD1wfI4Id8ONQFaYeZdO_gEY";
@@ -11,10 +13,16 @@ const REWARD_SECONDS = 7200;
 const FIRESTORE =
   `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
 
-const encoder = new TextEncoder();
+const TOKEN_URL = "https://oauth2.googleapis.com/token";
+const ADMOB_KEYS_URL =
+  "https://www.gstatic.com/admob/reward/verifier-keys.json";
 
 let cachedToken = null;
-let cachedTokenExpiry = 0;
+let tokenExpiration = 0;
+
+// -----------------------------------------
+// RESPOSTAS
+// -----------------------------------------
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -23,481 +31,746 @@ function json(data, status = 200) {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Headers": "Authorization, Content-Type",
-      "Access-Control-Allow-Methods": "POST, OPTIONS"
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS"
     }
   });
 }
 
-function base64url(bytes) {
+function text(data, status = 200) {
+  return new Response(data, {
+    status,
+    headers: {
+      "Content-Type": "text/plain"
+    }
+  });
+}
+
+// -----------------------------------------
+// BASE64 E JWT
+// -----------------------------------------
+
+function base64UrlEncodeBytes(bytes) {
   let binary = "";
+
   for (const byte of bytes) {
     binary += String.fromCharCode(byte);
   }
 
   return btoa(binary)
-    .replace(/=/g, "")
     .replace(/\+/g, "-")
-    .replace(/\//g, "_");
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
 }
 
-function decodeBase64(value) {
-  return Uint8Array.from(atob(value), c => c.charCodeAt(0));
-}
-
-function decodeBase64url(value) {
-  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
-  return decodeBase64(
-    normalized + "=".repeat((4 - normalized.length % 4) % 4)
+function base64UrlEncodeString(value) {
+  return base64UrlEncodeBytes(
+    new TextEncoder().encode(value)
   );
 }
 
+function base64UrlDecode(value) {
+  const normalized = value
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+
+  const padded =
+    normalized + "=".repeat((4 - normalized.length % 4) % 4);
+
+  const binary = atob(padded);
+
+  return Uint8Array.from(
+    binary,
+    character => character.charCodeAt(0)
+  );
+}
+
+function pemToBytes(pem) {
+  const clean = pem
+    .replace(/-----BEGIN PRIVATE KEY-----/g, "")
+    .replace(/-----END PRIVATE KEY-----/g, "")
+    .replace(/\s/g, "");
+
+  const binary = atob(clean);
+
+  return Uint8Array.from(
+    binary,
+    character => character.charCodeAt(0)
+  );
+}
+
+// -----------------------------------------
+// CONVERSÃO ECDSA DER PARA RAW
+// -----------------------------------------
+
 function derToRaw(der) {
-  let i = 0;
+  let offset = 0;
 
-  if (der[i++] !== 0x30) {
-    throw new Error("Assinatura DER inválida");
+  function readLength() {
+    let length = der[offset++];
+
+    if (length < 128) return length;
+
+    const count = length & 0x7f;
+
+    if (count === 0 || count > 2) {
+      throw new Error("Comprimento DER inválido");
+    }
+
+    length = 0;
+
+    for (let i = 0; i < count; i++) {
+      length = (length << 8) | der[offset++];
+    }
+
+    return length;
   }
 
-  const sequenceLength = der[i++];
-
-  if (sequenceLength !== der.length - 2 || der[i++] !== 0x02) {
-    throw new Error("Assinatura inválida");
+  if (der[offset++] !== 0x30) {
+    throw new Error("Sequência DER inválida");
   }
 
-  const rLength = der[i++];
-  const r = der.slice(i, i + rLength);
-  i += rLength;
+  const sequenceLength = readLength();
+  const sequenceEnd = offset + sequenceLength;
 
-  if (der[i++] !== 0x02) {
-    throw new Error("Assinatura inválida");
+  if (der[offset++] !== 0x02) {
+    throw new Error("Componente R inválido");
   }
 
-  const sLength = der[i++];
-  const s = der.slice(i, i + sLength);
-  i += sLength;
+  const rLength = readLength();
+  let r = der.slice(offset, offset + rLength);
+  offset += rLength;
 
-  if (i !== der.length) {
-    throw new Error("Assinatura inválida");
+  if (der[offset++] !== 0x02) {
+    throw new Error("Componente S inválido");
   }
 
-  function pad(value) {
+  const sLength = readLength();
+  let s = der.slice(offset, offset + sLength);
+  offset += sLength;
+
+  if (offset !== sequenceEnd) {
+    throw new Error("Assinatura DER incompleta");
+  }
+
+  function normalize(value) {
     while (value.length > 32 && value[0] === 0) {
       value = value.slice(1);
     }
 
     if (value.length > 32) {
-      throw new Error("Assinatura inválida");
+      throw new Error("Componente ECDSA muito grande");
     }
 
-    const result = new Uint8Array(32);
-    result.set(value, 32 - value.length);
-    return result;
+    const output = new Uint8Array(32);
+
+    output.set(value, 32 - value.length);
+
+    return output;
   }
 
   const raw = new Uint8Array(64);
-  raw.set(pad(r), 0);
-  raw.set(pad(s), 32);
+
+  raw.set(normalize(r), 0);
+  raw.set(normalize(s), 32);
 
   return raw;
 }
 
-async function getGoogleKey(keyId) {
-  const response = await fetch(
-    "https://www.gstatic.com/admob/reward/verifier-keys.json"
-  );
+// -----------------------------------------
+// FIREBASE SERVICE ACCOUNT
+// -----------------------------------------
 
-  if (!response.ok) {
-    throw new Error("Não foi possível obter chaves do Google");
+function getServiceAccount(env) {
+  if (!env.FIREBASE_SERVICE_ACCOUNT) {
+    throw new Error(
+      "Secret FIREBASE_SERVICE_ACCOUNT não configurado"
+    );
   }
 
-  const data = await response.json();
+  let account;
 
-  const key = data.keys.find(
-    k => String(k.keyId) === String(keyId)
-  );
-
-  if (!key) {
-    throw new Error("Chave do Google não encontrada");
+  try {
+    account = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
+  } catch {
+    throw new Error("JSON da conta de serviço inválido");
   }
 
-  return crypto.subtle.importKey(
-    "spki",
-    decodeBase64(key.base64),
-    { name: "ECDSA", namedCurve: "P-256" },
-    false,
-    ["verify"]
-  );
+  if (!account.client_email || !account.private_key) {
+    throw new Error("Conta de serviço incompleta");
+  }
+
+  return account;
 }
 
-async function verifyAdmobSignature(url) {
-  const rawQuery = url.search.slice(1);
+// -----------------------------------------
+// TOKEN GOOGLE
+// -----------------------------------------
 
-  const signatureMarker = "&signature=";
-  const keyMarker = "&key_id=";
-
-  const signatureIndex = rawQuery.lastIndexOf(signatureMarker);
-  const keyIndex = rawQuery.lastIndexOf(keyMarker);
-
-  if (signatureIndex < 0 || keyIndex <= signatureIndex) {
-    throw new Error("Assinatura ausente ou inválida");
-  }
-
-  const signedData = rawQuery.slice(0, signatureIndex);
-
-  const signatureText = rawQuery.slice(
-    signatureIndex + signatureMarker.length,
-    keyIndex
-  );
-
-  const keyId = rawQuery.slice(keyIndex + keyMarker.length);
-
+async function createGoogleAccessToken(env) {
   if (
-    !signedData ||
-    !signatureText ||
-    !/^\d+$/.test(keyId)
+    cachedToken &&
+    Date.now() < tokenExpiration
   ) {
-    throw new Error("Parâmetros de assinatura inválidos");
-  }
-
-  const publicKey = await getGoogleKey(keyId);
-  const signature = derToRaw(decodeBase64url(signatureText));
-
-  const valid = await crypto.subtle.verify(
-    { name: "ECDSA", hash: "SHA-256" },
-    publicKey,
-    signature,
-    encoder.encode(signedData)
-  );
-
-  if (!valid) {
-    throw new Error("Assinatura do AdMob não confere");
-  }
-
-  return new URLSearchParams(rawQuery);
-}
-
-async function getAccessToken(env) {
-  if (cachedToken && Date.now() < cachedTokenExpiry - 60000) {
     return cachedToken;
   }
 
-  if (!env.FIREBASE_SERVICE_ACCOUNT) {
-    throw new Error("FIREBASE_SERVICE_ACCOUNT não configurado");
-  }
+  const account = getServiceAccount(env);
+  const now = Math.floor(Date.now() / 1000);
 
-  const account = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
+  const header = {
+    alg: "RS256",
+    typ: "JWT"
+  };
 
-  const pem = account.private_key
-    .replace(/-----BEGIN PRIVATE KEY-----/g, "")
-    .replace(/-----END PRIVATE KEY-----/g, "")
-    .replace(/\s/g, "");
+  const payload = {
+    iss: account.client_email,
+    scope: "https://www.googleapis.com/auth/datastore",
+    aud: TOKEN_URL,
+    iat: now,
+    exp: now + 3600
+  };
+
+  const unsigned =
+    base64UrlEncodeString(JSON.stringify(header)) +
+    "." +
+    base64UrlEncodeString(JSON.stringify(payload));
 
   const privateKey = await crypto.subtle.importKey(
     "pkcs8",
-    decodeBase64(pem),
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    pemToBytes(account.private_key),
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      hash: "SHA-256"
+    },
     false,
     ["sign"]
   );
 
-  const now = Math.floor(Date.now() / 1000);
-
-  const header = base64url(
-    encoder.encode(JSON.stringify({
-      alg: "RS256",
-      typ: "JWT"
-    }))
-  );
-
-  const claims = base64url(
-    encoder.encode(JSON.stringify({
-      iss: account.client_email,
-      scope: "https://www.googleapis.com/auth/datastore",
-      aud: "https://oauth2.googleapis.com/token",
-      iat: now,
-      exp: now + 3600
-    }))
-  );
-
-  const unsigned = `${header}.${claims}`;
-
   const signature = await crypto.subtle.sign(
     "RSASSA-PKCS1-v1_5",
     privateKey,
-    encoder.encode(unsigned)
+    new TextEncoder().encode(unsigned)
   );
 
-  const assertion =
-    `${unsigned}.${base64url(new Uint8Array(signature))}`;
+  const jwt =
+    unsigned +
+    "." +
+    base64UrlEncodeBytes(new Uint8Array(signature));
 
-  const response = await fetch(
-    "https://oauth2.googleapis.com/token",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded"
-      },
-      body: new URLSearchParams({
-        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-        assertion
-      })
-    }
-  );
+  const result = await fetch(TOKEN_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: new URLSearchParams({
+      grant_type:
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion: jwt
+    })
+  });
 
-  const data = await response.json();
+  const data = await result.json();
 
-  if (!response.ok || !data.access_token) {
-    throw new Error("Falha na autenticação com Firebase");
+  if (!result.ok || !data.access_token) {
+    throw new Error("Falha na autenticação Google");
   }
 
   cachedToken = data.access_token;
-  cachedTokenExpiry = Date.now() + data.expires_in * 1000;
+
+  tokenExpiration =
+    Date.now() + (data.expires_in - 60) * 1000;
 
   return cachedToken;
 }
 
-async function firestore(env, path, method = "GET", body = null) {
-  const token = await getAccessToken(env);
+// -----------------------------------------
+// FIRESTORE
+// -----------------------------------------
 
-  const endpoint = path.startsWith(":")
-    ? `${FIRESTORE}${path}`
-    : `${FIRESTORE}/${path}`;
+async function firestoreRequest(env, path, options = {}) {
+  const token = await createGoogleAccessToken(env);
 
-  return fetch(endpoint, {
-    method,
+  return fetch(FIRESTORE + path, {
+    ...options,
     headers: {
       Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json"
-    },
-    body: body ? JSON.stringify(body) : undefined
+      "Content-Type": "application/json",
+      ...(options.headers || {})
+    }
   });
 }
 
-async function prepareReward(request, env) {
-  const authorization = request.headers.get("Authorization") || "";
+async function getDocument(env, path) {
+  const result = await firestoreRequest(env, path);
 
-  if (!authorization.startsWith("Bearer ")) {
-    return json({ error: "Autenticação necessária" }, 401);
+  if (result.status === 404) {
+    return null;
   }
 
-  const idToken = authorization.slice(7);
+  if (!result.ok) {
+    throw new Error("Erro ao consultar Firestore");
+  }
 
-  const authResponse = await fetch(
+  return result.json();
+}
+
+function getStringField(document, field) {
+  return document?.fields?.[field]?.stringValue || "";
+}
+
+function getTimestampField(document, field) {
+  return document?.fields?.[field]?.timestampValue || "";
+}
+
+// -----------------------------------------
+// VALIDAR USUÁRIO FIREBASE
+// -----------------------------------------
+
+async function getFirebaseUser(idToken) {
+  const result = await fetch(
     `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${FIREBASE_API_KEY}`,
     {
       method: "POST",
       headers: {
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({ idToken })
+      body: JSON.stringify({
+        idToken
+      })
     }
   );
 
-  if (!authResponse.ok) {
-    return json({ error: "Sessão Firebase inválida" }, 401);
+  const data = await result.json();
+
+  if (
+    !result.ok ||
+    !data.users ||
+    !data.users[0]
+  ) {
+    throw new Error("Token Firebase inválido");
   }
 
-  const authData = await authResponse.json();
-  const userId = authData.users?.[0]?.localId;
+  return data.users[0];
+}
 
-  if (!userId) {
-    return json({ error: "Usuário não identificado" }, 401);
+// -----------------------------------------
+// PREPARAR RECOMPENSA
+// -----------------------------------------
+
+async function prepareReward(request, env) {
+  const authorization =
+    request.headers.get("Authorization") || "";
+
+  if (!authorization.startsWith("Bearer ")) {
+    return json(
+      { error: "Autenticação necessária" },
+      401
+    );
+  }
+
+  const idToken = authorization.slice(7);
+
+  const user = await getFirebaseUser(idToken);
+  const uid = user.localId;
+
+  if (!uid || !/^[a-zA-Z0-9_-]+$/.test(uid)) {
+    return json({ error: "UID inválido" }, 400);
   }
 
   const nonce = crypto.randomUUID();
-  const createdAt = new Date().toISOString();
 
-  const response = await firestore(
-    env,
-    `admob_pending?documentId=${nonce}`,
-    "POST",
-    {
+  const now = new Date();
+
+  const expires = new Date(
+    now.getTime() + 60 * 60 * 1000
+  );
+
+  const documentName =
+    `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/admob_pending/${nonce}`;
+
+  const write = {
+    update: {
+      name: documentName,
       fields: {
-        userId: { stringValue: userId },
-        createdAt: { timestampValue: createdAt }
+        uid: {
+          stringValue: uid
+        },
+        createdAt: {
+          timestampValue: now.toISOString()
+        },
+        expiresAt: {
+          timestampValue: expires.toISOString()
+        }
       }
+    },
+    currentDocument: {
+      exists: false
+    }
+  };
+
+  const result = await firestoreRequest(
+    env,
+    ":commit",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        writes: [write]
+      })
     }
   );
 
-  if (!response.ok) {
-    throw new Error("Não foi possível criar recompensa pendente");
+  if (!result.ok) {
+    return json(
+      { error: "Falha ao preparar recompensa" },
+      500
+    );
   }
 
-  return json({ customData: nonce });
+  return json({
+    customData: nonce,
+    userId: uid,
+    rewardSeconds: REWARD_SECONDS
+  });
 }
 
-async function processReward(request, env) {
-  const params = await verifyAdmobSignature(
-    new URL(request.url)
-  );
+// -----------------------------------------
+// VERIFICAR ASSINATURA ADMOB
+// -----------------------------------------
+
+async function verifyAdmobSignature(url) {
+  const rawQuery = url.search.startsWith("?")
+    ? url.search.slice(1)
+    : url.search;
+
+  const signaturePosition =
+    rawQuery.lastIndexOf("&signature=");
+
+  const keyPosition =
+    rawQuery.lastIndexOf("&key_id=");
 
   if (
-    params.get("ad_unit") !== ADMOB_AD_UNIT_ID ||
-    params.get("reward_amount") !== REWARD_AMOUNT ||
-    params.get("reward_item") !== REWARD_ITEM
+    signaturePosition < 0 ||
+    keyPosition < 0 ||
+    keyPosition < signaturePosition
   ) {
-    return json({
-      error: "Anúncio ou recompensa não autorizados"
-    }, 400);
+    throw new Error("Parâmetros de assinatura ausentes");
   }
 
-  const transactionId = params.get("transaction_id");
-  const nonce = params.get("custom_data");
-  let timestamp = Number(params.get("timestamp"));
+  const signedContent =
+    rawQuery.slice(0, signaturePosition);
+
+  const signatureText =
+    url.searchParams.get("signature");
+
+  const keyId =
+    url.searchParams.get("key_id");
+
+  if (!signatureText || !keyId) {
+    throw new Error("Assinatura ou chave ausente");
+  }
+
+  const keysResponse = await fetch(ADMOB_KEYS_URL);
+
+  if (!keysResponse.ok) {
+    throw new Error("Falha ao obter chaves AdMob");
+  }
+
+  const keysData = await keysResponse.json();
+
+  const keyData = keysData.keys?.find(
+    key => String(key.keyId) === String(keyId)
+  );
+
+  if (!keyData?.base64) {
+    throw new Error("Chave pública não encontrada");
+  }
+
+  const publicKeyBytes = Uint8Array.from(
+    atob(keyData.base64),
+    character => character.charCodeAt(0)
+  );
+
+  const publicKey = await crypto.subtle.importKey(
+    "spki",
+    publicKeyBytes,
+    {
+      name: "ECDSA",
+      namedCurve: "P-256"
+    },
+    false,
+    ["verify"]
+  );
+
+  const signatureDer =
+    base64UrlDecode(signatureText);
+
+  const signatureRaw =
+    derToRaw(signatureDer);
+
+  const valid = await crypto.subtle.verify(
+    {
+      name: "ECDSA",
+      hash: "SHA-256"
+    },
+    publicKey,
+    signatureRaw,
+    new TextEncoder().encode(signedContent)
+  );
+
+  if (!valid) {
+    throw new Error("Assinatura AdMob inválida");
+  }
+
+  return true;
+}
+
+// -----------------------------------------
+// PROCESSAR CALLBACK ADMOB
+// -----------------------------------------
+
+async function processAdmobCallback(url, env) {
+  await verifyAdmobSignature(url);
+
+  const adUnit =
+    url.searchParams.get("ad_unit");
+
+  const rewardAmount =
+    url.searchParams.get("reward_amount");
+
+  const rewardItem =
+    url.searchParams.get("reward_item");
+
+  const transactionId =
+    url.searchParams.get("transaction_id");
+
+  const customData =
+    url.searchParams.get("custom_data");
+
+  const callbackUserId =
+    url.searchParams.get("user_id");
+
+  const timestamp = Number(
+    url.searchParams.get("timestamp")
+  );
+
+  if (adUnit !== ADMOB_AD_UNIT_ID) {
+    throw new Error("Unidade de anúncio inválida");
+  }
+
+  if (
+    rewardAmount !== REWARD_AMOUNT ||
+    rewardItem !== REWARD_ITEM
+  ) {
+    throw new Error("Recompensa inválida");
+  }
 
   if (
     !transactionId ||
     !/^[a-fA-F0-9]{16,128}$/.test(transactionId)
   ) {
-    return json({ error: "Transação inválida" }, 400);
-  }
-
-  if (!nonce || !/^[a-f0-9-]{36}$/i.test(nonce)) {
-    return json({
-      error: "Identificador da recompensa inválido"
-    }, 400);
-  }
-
-  // Compatibilidade com timestamp em microssegundos.
-  if (timestamp > 1e14) {
-    timestamp = Math.floor(timestamp / 1000);
+    throw new Error("ID de transação inválido");
   }
 
   if (
-    !Number.isFinite(timestamp) ||
-    Math.abs(Date.now() - timestamp) > 7 * 24 * 60 * 60 * 1000
+    !customData ||
+    !/^[a-fA-F0-9-]{36}$/.test(customData)
   ) {
-    return json({ error: "Data da recompensa inválida" }, 400);
+    throw new Error("Código de recompensa inválido");
   }
 
-  const pendingResponse = await firestore(
-    env,
-    `admob_pending/${nonce}`
-  );
-
-  if (pendingResponse.status === 404) {
-    return json({
-      error: "Recompensa já utilizada ou inexistente"
-    }, 200);
+  if (!Number.isFinite(timestamp) || timestamp <= 0) {
+    throw new Error("Horário inválido");
   }
 
-  if (!pendingResponse.ok) {
-    throw new Error("Falha ao consultar recompensa pendente");
+  // Aceita timestamp em segundos, milissegundos
+  // ou microssegundos.
+  const eventTime = timestamp > 1e14
+    ? timestamp / 1000
+    : timestamp > 1e11
+      ? timestamp
+      : timestamp * 1000;
+
+  if (eventTime > Date.now() + 5 * 60 * 1000) {
+    throw new Error("Horário futuro inválido");
   }
 
-  const pending = await pendingResponse.json();
+  // Verificar duplicidade antes de creditar.
+  const markerPath =
+    `/admob_transactions/${transactionId}`;
 
-  const userId = pending.fields?.userId?.stringValue;
+  const existingMarker =
+    await getDocument(env, markerPath);
 
-  const createdAt = Date.parse(
-    pending.fields?.createdAt?.timestampValue || ""
-  );
-
-  if (
-    !userId ||
-    !Number.isFinite(createdAt) ||
-    Date.now() - createdAt > 24 * 60 * 60 * 1000 ||
-    createdAt > Date.now() + 5 * 60 * 1000
-  ) {
-    return json({ error: "Recompensa expirada" }, 200);
+  if (existingMarker) {
+    return "Recompensa já processada";
   }
+
+  // Consultar recompensa pendente.
+  const pendingPath =
+    `/admob_pending/${customData}`;
+
+  const pending =
+    await getDocument(env, pendingPath);
+
+  if (!pending) {
+    throw new Error("Recompensa pendente não encontrada");
+  }
+
+  const uid = getStringField(pending, "uid");
+
+  const expiresAt =
+    getTimestampField(pending, "expiresAt");
+
+  if (!uid || !expiresAt) {
+    throw new Error("Dados pendentes inválidos");
+  }
+
+  if (Date.parse(expiresAt) < Date.now()) {
+    throw new Error("Recompensa expirada");
+  }
+
+  if (callbackUserId && callbackUserId !== uid) {
+    throw new Error("Usuário do callback não corresponde");
+  }
+
+  const base =
+    `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
 
   const userDocument =
-    `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${userId}`;
+    `${base}/users/${uid}`;
 
   const markerDocument =
-    `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/admob_transactions/${transactionId}`;
+    `${base}/admob_transactions/${transactionId}`;
 
   const pendingDocument =
-    `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/admob_pending/${nonce}`;
+    `${base}/admob_pending/${customData}`;
 
-  const commitResponse = await firestore(
-    env,
-    ":commit",
-    "POST",
+  // Uma única operação atômica:
+  // 1. Acrescenta duas horas.
+  // 2. Conta o anúncio.
+  // 3. Cria o marcador da transação.
+  // 4. Apaga a recompensa pendente.
+  const writes = [
     {
-      writes: [
-        {
-          transform: {
-            document: userDocument,
-            fieldTransforms: [
-              {
-                fieldPath: "remainingSeconds",
-                increment: {
-                  integerValue: String(REWARD_SECONDS)
-                }
-              },
-              {
-                fieldPath: "adsWatchedCount",
-                increment: {
-                  integerValue: "1"
-                }
-              },
-              {
-                fieldPath: "updatedAt",
-                setToServerValue: "REQUEST_TIME"
-              }
-            ]
-          },
-          currentDocument: { exists: true }
-        },
-        {
-          update: {
-            name: markerDocument,
-            fields: {
-              userId: { stringValue: userId },
-              rewardSeconds: {
-                integerValue: String(REWARD_SECONDS)
-              },
-              transactionId: {
-                stringValue: transactionId
-              },
-              createdAt: {
-                timestampValue: new Date().toISOString()
-              }
+      transform: {
+        document: userDocument,
+        fieldTransforms: [
+          {
+            fieldPath: "remainingSeconds",
+            increment: {
+              integerValue: String(REWARD_SECONDS)
             }
           },
-          currentDocument: { exists: false }
-        },
-        {
-          delete: pendingDocument,
-          currentDocument: { exists: true }
+          {
+            fieldPath: "adsWatchedCount",
+            increment: {
+              integerValue: "1"
+            }
+          },
+          {
+            fieldPath: "updatedAt",
+            setToServerValue: "REQUEST_TIME"
+          }
+        ]
+      }
+    },
+    {
+      update: {
+        name: markerDocument,
+        fields: {
+          uid: {
+            stringValue: uid
+          },
+          transactionId: {
+            stringValue: transactionId
+          },
+          customData: {
+            stringValue: customData
+          },
+          rewardSeconds: {
+            integerValue: String(REWARD_SECONDS)
+          },
+          createdAt: {
+            timestampValue: new Date().toISOString()
+          }
         }
-      ]
+      },
+      currentDocument: {
+        exists: false
+      }
+    },
+    {
+      delete: pendingDocument,
+      currentDocument: {
+        exists: true
+      }
+    }
+  ];
+
+  const commit = await firestoreRequest(
+    env,
+    ":commit",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        writes
+      })
     }
   );
 
-  if (!commitResponse.ok) {
-    const markerCheck = await firestore(
-      env,
-      `admob_transactions/${transactionId}`
-    );
+  if (!commit.ok) {
+    // Se outra tentativa já creditou a mesma
+    // transação, responder como processada.
+    const markerAfterFailure =
+      await getDocument(env, markerPath);
 
-    if (markerCheck.ok) {
-      return json({
-        success: true,
-        duplicate: true
-      });
+    if (markerAfterFailure) {
+      return "Recompensa já processada";
     }
 
-    throw new Error("Falha ao gravar recompensa no Firestore");
+    throw new Error(
+      "Falha ao registrar recompensa no Firestore"
+    );
   }
 
-  return json({
-    success: true,
-    creditedSeconds: REWARD_SECONDS
-  });
+  return "Recompensa creditada";
 }
+
+// -----------------------------------------
+// WORKER PRINCIPAL
+// -----------------------------------------
 
 export default {
   async fetch(request, env) {
-    try {
-      const url = new URL(request.url);
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Headers":
+            "Authorization, Content-Type",
+          "Access-Control-Allow-Methods":
+            "GET, POST, OPTIONS"
+        }
+      });
+    }
 
-      if (request.method === "OPTIONS") {
-        return json({ success: true });
+    const url = new URL(request.url);
+
+    try {
+      // Verificação básica do Worker.
+      if (
+        url.pathname === "/" &&
+        request.method === "GET"
+      ) {
+        return json({
+          status: "online",
+          worker: "RevHunter",
+          version: 2
+        });
       }
 
+      // Preparar anúncio e gerar customData.
       if (
         url.pathname === "/admob/prepare" &&
         request.method === "POST"
@@ -505,21 +778,34 @@ export default {
         return await prepareReward(request, env);
       }
 
+      // Callback oficial do AdMob.
       if (
         url.pathname === "/admob/ssv" &&
         request.method === "GET"
       ) {
-        return await processReward(request, env);
+        const result =
+          await processAdmobCallback(url, env);
+
+        return text(result, 200);
       }
 
-      return json({ error: "Rota não encontrada" }, 404);
+      return json(
+        { error: "Rota não encontrada" },
+        404
+      );
 
     } catch (error) {
-      console.error("RevHunter Worker:", error.message);
+      console.error(
+        "RevHunter Worker:",
+        error.message
+      );
 
-      return json({
-        error: "Erro interno ao processar solicitação"
-      }, 500);
+      return json(
+        {
+          error: error.message || "Erro interno"
+        },
+        400
+      );
     }
   }
 };
