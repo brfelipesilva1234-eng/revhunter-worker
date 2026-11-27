@@ -1,5 +1,5 @@
 
-// RevHunter Worker - atualização 2
+// RevHunter Worker - atualização 3 (diagnóstico Firestore)
 
 const PROJECT_ID = "gen-lang-client-09069058-2a321";
 const DATABASE_ID = "revhunter";
@@ -272,7 +272,10 @@ async function createGoogleAccessToken(env) {
   const data = await result.json();
 
   if (!result.ok || !data.access_token) {
-    throw new Error("Falha na autenticação Google");
+    throw new Error(
+      "Falha na autenticação Google: " +
+      JSON.stringify(data)
+    );
   }
 
   cachedToken = data.access_token;
@@ -308,7 +311,11 @@ async function getDocument(env, path) {
   }
 
   if (!result.ok) {
-    throw new Error("Erro ao consultar Firestore");
+    const details = await result.text();
+
+    throw new Error(
+      "Erro ao consultar Firestore: " + details
+    );
   }
 
   return result.json();
@@ -347,7 +354,10 @@ async function getFirebaseUser(idToken) {
     !data.users ||
     !data.users[0]
   ) {
-    throw new Error("Token Firebase inválido");
+    throw new Error(
+      "Token Firebase inválido: " +
+      JSON.stringify(data)
+    );
   }
 
   return data.users[0];
@@ -419,9 +429,21 @@ async function prepareReward(request, env) {
     }
   );
 
+  // ALTERAÇÃO: MOSTRAR ERRO REAL DO FIRESTORE
+
   if (!result.ok) {
+    const errorDetails = await result.text();
+
+    console.error(
+      "Firestore prepare error:",
+      errorDetails
+    );
+
     return json(
-      { error: "Falha ao preparar recompensa" },
+      {
+        error: "Falha ao preparar recompensa",
+        details: errorDetails
+      },
       500
     );
   }
@@ -582,8 +604,6 @@ async function processAdmobCallback(url, env) {
     throw new Error("Horário inválido");
   }
 
-  // Aceita timestamp em segundos, milissegundos
-  // ou microssegundos.
   const eventTime = timestamp > 1e14
     ? timestamp / 1000
     : timestamp > 1e11
@@ -595,6 +615,7 @@ async function processAdmobCallback(url, env) {
   }
 
   // Verificar duplicidade antes de creditar.
+
   const markerPath =
     `/admob_transactions/${transactionId}`;
 
@@ -606,6 +627,7 @@ async function processAdmobCallback(url, env) {
   }
 
   // Consultar recompensa pendente.
+
   const pendingPath =
     `/admob_pending/${customData}`;
 
@@ -650,6 +672,7 @@ async function processAdmobCallback(url, env) {
   // 2. Conta o anúncio.
   // 3. Cria o marcador da transação.
   // 4. Apaga a recompensa pendente.
+
   const writes = [
     {
       transform: {
@@ -719,8 +742,13 @@ async function processAdmobCallback(url, env) {
   );
 
   if (!commit.ok) {
-    // Se outra tentativa já creditou a mesma
-    // transação, responder como processada.
+    const commitDetails = await commit.text();
+
+    console.error(
+      "Firestore reward commit error:",
+      commitDetails
+    );
+
     const markerAfterFailure =
       await getDocument(env, markerPath);
 
@@ -729,7 +757,8 @@ async function processAdmobCallback(url, env) {
     }
 
     throw new Error(
-      "Falha ao registrar recompensa no Firestore"
+      "Falha ao registrar recompensa no Firestore: " +
+      commitDetails
     );
   }
 
@@ -759,6 +788,7 @@ export default {
 
     try {
       // Verificação básica do Worker.
+
       if (
         url.pathname === "/" &&
         request.method === "GET"
@@ -766,11 +796,12 @@ export default {
         return json({
           status: "online",
           worker: "RevHunter",
-          version: 2
+          version: 3
         });
       }
 
       // Preparar anúncio e gerar customData.
+
       if (
         url.pathname === "/admob/prepare" &&
         request.method === "POST"
@@ -779,6 +810,7 @@ export default {
       }
 
       // Callback oficial do AdMob.
+
       if (
         url.pathname === "/admob/ssv" &&
         request.method === "GET"
@@ -797,7 +829,8 @@ export default {
     } catch (error) {
       console.error(
         "RevHunter Worker:",
-        error.message
+        error.message,
+        error.stack
       );
 
       return json(
