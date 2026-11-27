@@ -1,19 +1,24 @@
 
-// RevHunter Worker - atualização 3 (diagnóstico Firestore)
+// RevHunter Worker - versão 4
+// AdMob SSV + Firebase Firestore
 
 const PROJECT_ID = "gen-lang-client-09069058-2a321";
 const DATABASE_ID = "revhunter";
 const FIREBASE_API_KEY = "AIzaSyCDsSxAMZ3HD1wfI4Id8ONQFaYeZdO_gEY";
 
 const ADMOB_AD_UNIT_ID = "3519786958";
+
 const REWARD_AMOUNT = "2";
-const REWARD_ITEM = "horas";
+const REWARD_ITEM = "Reward";
 const REWARD_SECONDS = 7200;
+
+const SSV_TEST_DATA = "REVHUNTER_SSV_TEST";
 
 const FIRESTORE =
   `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
+
 const ADMOB_KEYS_URL =
   "https://www.gstatic.com/admob/reward/verifier-keys.json";
 
@@ -137,7 +142,7 @@ function derToRaw(der) {
   }
 
   const rLength = readLength();
-  let r = der.slice(offset, offset + rLength);
+  const r = der.slice(offset, offset + rLength);
   offset += rLength;
 
   if (der[offset++] !== 0x02) {
@@ -145,7 +150,7 @@ function derToRaw(der) {
   }
 
   const sLength = readLength();
-  let s = der.slice(offset, offset + sLength);
+  const s = der.slice(offset, offset + sLength);
   offset += sLength;
 
   if (offset !== sequenceEnd) {
@@ -162,7 +167,6 @@ function derToRaw(der) {
     }
 
     const output = new Uint8Array(32);
-
     output.set(value, 32 - value.length);
 
     return output;
@@ -429,8 +433,6 @@ async function prepareReward(request, env) {
     }
   );
 
-  // ALTERAÇÃO: MOSTRAR ERRO REAL DO FIRESTORE
-
   if (!result.ok) {
     const errorDetails = await result.text();
 
@@ -551,6 +553,7 @@ async function verifyAdmobSignature(url) {
 // -----------------------------------------
 
 async function processAdmobCallback(url, env) {
+  // A assinatura precisa ser válida inclusive no teste.
   await verifyAdmobSignature(url);
 
   const adUnit =
@@ -575,9 +578,13 @@ async function processAdmobCallback(url, env) {
     url.searchParams.get("timestamp")
   );
 
+  // Verificar unidade de anúncio.
+
   if (adUnit !== ADMOB_AD_UNIT_ID) {
     throw new Error("Unidade de anúncio inválida");
   }
+
+  // Verificar prêmio.
 
   if (
     rewardAmount !== REWARD_AMOUNT ||
@@ -586,9 +593,23 @@ async function processAdmobCallback(url, env) {
     throw new Error("Recompensa inválida");
   }
 
+  // TESTE DO ADMOB:
+  // Não consulta Firestore e não credita horas.
+  // A assinatura e os dados do anúncio já foram validados.
+
+  if (customData === SSV_TEST_DATA) {
+    console.log("AdMob SSV test validated");
+
+    return "Teste SSV validado";
+  }
+
+  // ---------------------------------------
+  // A PARTIR DAQUI É RECOMPENSA REAL
+  // ---------------------------------------
+
   if (
     !transactionId ||
-    !/^[a-fA-F0-9]{16,128}$/.test(transactionId)
+    !/^[A-Za-z0-9_-]{16,256}$/.test(transactionId)
   ) {
     throw new Error("ID de transação inválido");
   }
@@ -614,7 +635,7 @@ async function processAdmobCallback(url, env) {
     throw new Error("Horário futuro inválido");
   }
 
-  // Verificar duplicidade antes de creditar.
+  // Verificar transação duplicada.
 
   const markerPath =
     `/admob_transactions/${transactionId}`;
@@ -667,11 +688,11 @@ async function processAdmobCallback(url, env) {
   const pendingDocument =
     `${base}/admob_pending/${customData}`;
 
-  // Uma única operação atômica:
-  // 1. Acrescenta duas horas.
-  // 2. Conta o anúncio.
-  // 3. Cria o marcador da transação.
-  // 4. Apaga a recompensa pendente.
+  // Commit atômico:
+  // 1. Adiciona 7200 segundos.
+  // 2. Incrementa anúncios assistidos.
+  // 3. Cria marcador contra duplicidade.
+  // 4. Exclui recompensa pendente.
 
   const writes = [
     {
@@ -787,7 +808,7 @@ export default {
     const url = new URL(request.url);
 
     try {
-      // Verificação básica do Worker.
+      // Status do Worker.
 
       if (
         url.pathname === "/" &&
@@ -796,11 +817,11 @@ export default {
         return json({
           status: "online",
           worker: "RevHunter",
-          version: 3
+          version: 4
         });
       }
 
-      // Preparar anúncio e gerar customData.
+      // Preparar recompensa.
 
       if (
         url.pathname === "/admob/prepare" &&
@@ -809,7 +830,7 @@ export default {
         return await prepareReward(request, env);
       }
 
-      // Callback oficial do AdMob.
+      // Callback oficial SSV do AdMob.
 
       if (
         url.pathname === "/admob/ssv" &&
